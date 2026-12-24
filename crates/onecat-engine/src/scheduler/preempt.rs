@@ -127,6 +127,37 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Fails a request whose KV prefix registration errored during `admit_waiting()` with an
+    /// explicit `FinishReason::InternalError` instead of silently dropping its response channel.
+    pub(super) fn fail_admission_internal_error(
+        &mut self,
+        req: crate::request::GenerateRequest,
+        completion_tokens: usize,
+        reason: &str,
+    ) {
+        let seq_id = req.id;
+        self.fail_pending_pd_hold(seq_id, reason);
+        let (prompt_tokens, cached_tokens, text_delta) = self.detok_states.remove(&seq_id).map_or(
+            (req.prompt_tokens.len(), 0, String::new()),
+            |d| {
+                let tail = d.decoded_text[d.emitted_len..].to_string();
+                (d.prompt_len, d.cached_tokens, tail)
+            },
+        );
+        let _ = req.tx.send(TokenOutput {
+            token_id: -1,
+            text_delta,
+            finish_reason: Some(FinishReason::InternalError),
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            logprob_info: None,
+            matched_stop: None,
+            telemetry: None,
+        });
+        self.promote_prefix_leader_followers(seq_id);
+    }
+
     pub(super) fn make_decode_space(&mut self) -> Option<()> {
         // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
         while self.running.len() > 1 {
